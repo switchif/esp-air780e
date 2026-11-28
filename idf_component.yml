@@ -1,0 +1,25 @@
+dependencies:
+  78/uart-uhci:
+    rules:
+    - if: target not in [esp32]
+    version: ^0.4.1
+  espressif/mqtt:
+    matches:
+    - if: idf_version >=6.0
+    version: ^1.0.0
+  idf: '>=5.5.2'
+description: >-
+  ESP32 Cat.1 cellular module component based on esp-ml307.
+  Adds Luatos Air780E (EC618) support alongside ML307 / EC801E / NT26K.
+files:
+  exclude:
+  - .git
+  - dist
+license: Apache-2.0
+repository: git://github.com/switchif/esp-air780e.git
+# Upstream lineage: forked from 78/esp-ml307 v3.8.3
+repository_info:
+  commit_sha: e05390b934c43eca1a4c5a6e7eacb2e99b91bd43
+  path: .
+url: https://github.com/switchif/esp-air780e
+version: 3.8.3-air780e.1
