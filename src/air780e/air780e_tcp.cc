@@ -229,9 +229,40 @@ NetworkResult<> Air780eTcp::Connect(const std::string& host, int port) {
      * 上面已经由 AtResult 判定并走了修复流程，不需要再逐条查链路表。
      * 真是坏的，第一次发包/收包时也会暴露出来，并触发重连。 */
     if (udp_) {
+        /* 【必须确认模组真的就绪，不能只看 CIPSTART 的 OK】
+         *
+         * AT+CIPSTART 回 OK 只表示"命令被接受"；模组真正建好 socket 后
+         * 会再发一条 "<id>, CONNECT OK"。这两个事件之间有一个窗口，
+         * 在窗口内发任何数据都会被 +CME ERROR: 3（operation not allowed）拒掉。
+         *
+         * 实测铁证（4g_unstable2.log / verify_pinhole.log，每次新建 UDP 通道必现）：
+         *   89328  link 2 ready (UDP)
+         *   89538  SEND OK not received (32 bytes), captured='+CME ERROR: 3
+         *                                                     2, CONNECT OK'   ← 迟到 210ms
+         * 被拒的正是建连后第一个包（UDP 探测 / NAT 打洞包），
+         * 后果就是「首次唤醒有文字没声音，退出再唤醒就好」。
+         *
+         * 这里等这条 URC，最多 500ms（实测通常 50~200ms 就到）。
+         * 比原来 1.2 秒的 CIPSTATUS 轮询快得多，也不像"直接认为成功"那样漏掉就绪状态。
+         * 等不到也继续（乐观）：不能因为某版模组固件不发这条 URC 就卡死连接。 */
+        at_uart_->StartRawCapture();
+        bool link_up = false;
+        for (int i = 0; i < 10; i++) {
+            if (at_uart_->PeekRawCapture().find("CONNECT OK") != std::string::npos) {
+                link_up = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        at_uart_->StopRawCapture();
         connected_ = true;
         s_connect_fail_count = 0;
-        ESP_LOGI(TAG, "link %d ready (UDP)", link_id_);
+        if (link_up) {
+            ESP_LOGI(TAG, "link %d ready (UDP)", link_id_);
+        } else {
+            ESP_LOGW(TAG, "link %d: CONNECT OK not seen in 500ms, continue optimistically",
+                     link_id_);
+        }
         StartRxTask();
         return {};
     }
@@ -318,6 +349,14 @@ int Air780eTcp::Send(const std::string& data) {
     }
 
     size_t total_sent = 0;
+    /* 本次发送如果撞见标准模式提示符（'>'），说明模组把 CIPQSEND=1 丢了
+     * （中途复位 / 掉电 / 收到 +CME ERROR 后状态回退都会这样）。
+     * 发完这一包后必须重设，否则后面每一包都走慢速路径：
+     *   · 标准模式要等 SEND OK，单包从 ~25ms 变成 ~140ms
+     *   · '>' 没有换行，在共享 AtUart 下同步点脆弱（实测 captured='> ' 超时）
+     * 这里只置标志，重设放在 while 外——Send 内部持着 IoMutex，
+     * 在锁内再调 SendCommand 会自我死锁。 */
+    bool need_restore_quick_send = false;
     while (total_sent < data.size()) {
         size_t chunk = std::min(data.size() - total_sent, (size_t)AIR780E_MAX_PACKET);
         std::string command = "AT+CIPSEND=" + std::to_string(link_id_) + "," + std::to_string(chunk);
@@ -350,6 +389,12 @@ int Air780eTcp::Send(const std::string& data) {
         }
 
         bool prompt_seen = false;
+        /* 区分两种提示符，语义完全不同：
+         *   DATA ACCEPT  → 快发模式（CIPQSEND=1），它就是接收确认，不用再等 SEND OK
+         *   '>'          → 标准模式，只是"请发数据"，发完还得等 SEND OK
+         * 原来两者混为一谈，见到 '>' 也当成功直接返回，等于把没发完的数据
+         * 当成发出去了。 */
+        bool standard_prompt = false;
         for (int i = 0; i < 20; i++) {
             vTaskDelay(pdMS_TO_TICKS(5));
             /* 全程只读快照，raw_capture_ 从 StartRawCapture() 到 StopRawCapture()
@@ -358,9 +403,14 @@ int Air780eTcp::Send(const std::string& data) {
              * DATA ACCEPT / '>' 行当普通 AT 响应处理，污染 MQTT 的 CONNACK、
              * PUBLISH 解析（实测 body 出现 "state":"s 等 JSON 片段，会话起不来）。 */
             std::string resp = at_uart_->PeekRawCapture();
-            if (resp.find("DATA ACCEPT") != std::string::npos ||
-                resp.find('>') != std::string::npos) {
+            if (resp.find("DATA ACCEPT") != std::string::npos) {
                 prompt_seen = true;
+                break;
+            }
+            if (resp.find('>') != std::string::npos) {
+                prompt_seen = true;
+                standard_prompt = true;
+                need_restore_quick_send = true;
                 break;
             }
             if (resp.find("ERROR") != std::string::npos) {
@@ -378,7 +428,7 @@ int Air780eTcp::Send(const std::string& data) {
         }
 
         bool send_ok = false;
-        if (prompt_seen) {
+        if (prompt_seen && !standard_prompt) {
             /* 快发模式下 DATA ACCEPT 就是模块的接收确认，不再等 SEND OK
              * （模块在快发模式不发它）。短等一下让残余响应落进捕获区，
              * 最后由本次的 StopRawCapture() 统一丢弃，全程只有一对开关。 */
@@ -436,6 +486,21 @@ int Air780eTcp::Send(const std::string& data) {
         send_fail_streak_ = 0;
         total_sent += chunk;
     }
+    /* 本次发送撞见过标准模式提示符（'>'）→ 快发模式丢了，重新打开。
+     *
+     * 放在 while 外有两个原因：
+     * 1) IoMutex 已释放（send_lock 是循环内作用域），SendCommand 可以安全加锁；
+     *    在锁内调用会自我死锁。
+     * 2) 只有走到这里才说明所有 chunk 都发成功了（失败路径都提前 return），
+     *    模组此刻已回到命令模式，发 AT+CIPQSEND 才是合法的。
+     *
+     * 不重设的后果：后续每包都要走标准模式慢速路径（等 SEND OK），
+     * 上行 16 包/s 压不住，队列贴满开始丢包 —— 表现为语音越说越卡。 */
+    if (need_restore_quick_send) {
+        ESP_LOGW(TAG, "link %d: '>' standard prompt detected — CIPQSEND lost, restoring",
+                 link_id_);
+        static_cast<void>(at_uart_->SendCommand("AT+CIPQSEND=1", 2000));
+    }
     return static_cast<int>(total_sent);
 }
 
@@ -449,8 +514,24 @@ size_t Air780eTcp::ReadOnce(size_t max_len) {
 
     /* SSL 链路上 CIPRXGET=3（HEX 读）会回 +CME ERROR: 3。原来每次读取都先试一遍，
      * 白白吃满 5 秒超时——而接收任务持有 io_mutex_，发送线程就被彻底堵死了
-     * （表现就是音频发不出去、"发送失败"）。第一次失败后记住，之后只走 mode 2。 */
-    if (!hex_unsupported_) {
+     * （表现就是音频发不出去、"发送失败"）。第一次失败后记住，之后只走 mode 2。
+     *
+     * 【UDP 直接跳过 mode 3，别试】
+     * mode 3 是 HEX 读（二进制→ASCII 十六进制），UDP 的 mode 2 本来就返回原始
+     * 字节、二进制安全，根本不需要 HEX。
+     *
+     * 更要紧的是时序：这段探测是接收任务在建连后做的**第一件事**。模组以
+     * +CME ERROR: 3 拒绝它之后，状态需要时间恢复，而主任务几乎同时发出的
+     * 第一个打洞包（NAT pinhole）就吃到同一个错误 ——
+     *   560248  link 2 ready (UDP)
+     *   560258  CIPRXGET=3 unsupported here, use mode 2
+     *   560458  SEND OK not received (32 bytes), captured='+CME ERROR: 3'
+     * 打洞包没出去 → 4G NAT 表项没建立 → 服务器下行的 TTS 首包被丢弃
+     * → 「首次唤醒有文字没声音，退出再唤醒就正常」。
+     *
+     * 而 hex_unsupported_ 是实例成员：一旦置位就不再探测，所以只有**一个连接
+     * 实例的第一次**会中招 —— 实测 6 分钟 10 次唤醒只出现 1 次，与现象吻合。 */
+    if (!udp_ && !hex_unsupported_) {
         pending_rlen_ = -1;
         auto result =
             at_uart_->SendCommand("AT+CIPRXGET=3," + id + "," + std::to_string(max_len), 1500);
